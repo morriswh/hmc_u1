@@ -1,24 +1,32 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <time.h>
+#include <omp.h>
 
 #include "u1.h"
 #include "hmc.h"
 
-// int main(int argc, char *argv[]) {
 int main() {
-    clock_t t;
-    t = clock();
+    double t; 
+    t = omp_get_wtime();
 
-    lattice_t lattice = init_lattice(4,8,1.5);
+    // clock_t t;
+    // t = clock();
 
-    // random_configuration(&lattice);
-    unit_configuration(&lattice);
-    run_hmc(&lattice, 10000, 10);
-    destroy_lattice(&lattice);
+    int32_t dim[] = {4,4,4,8}; double beta = 3.0; double mass = 1.0;
+    // int32_t dim[] = {16,16,16,32}; double beta = 6.0; double mass = 1.0;
+    lattice_t *lat = init_lattice(dim,beta,mass);
+    unit_configuration(lat);
 
-    t = clock() - t;
-    printf("Elapsed time: %fs\n", (float)t/CLOCKS_PER_SEC);
+    if ( hmc_run(lat, 10000, 100, 0.01) < 0 ) return EXIT_FAILURE;
+
+    destroy_lattice(lat);
+
+    t = omp_get_wtime() - t;
+    // printf("Elapsed time: %lf\n", time_spent);
+
+    // t = (float)(clock() - t)/CLOCKS_PER_SEC;
+    printf("Elapsed time: %f(s)\n", t);
 
     return EXIT_SUCCESS;
 }
