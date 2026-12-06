@@ -8,7 +8,6 @@
 #include <omp.h>
 
 #include "sizes.h"
-#include "fermion.h"
 
 static inline int32_t shift(const lattice_t *lat, int64_t i, const int32_t c[D], int32_t mu, int32_t dir) {
     const int32_t n = c[mu] + dir;
@@ -24,7 +23,6 @@ static inline void site_coords(const lattice_t *lat, int32_t i, int32_t c[D]) {
 }
 
 static inline double rand_num(gsl_rng *rng) {
-    // replace this with a better rng
     // return (double)rand()/RAND_MAX;
     return (double)gsl_rng_get(rng)/gsl_rng_max(rng);
 }
@@ -45,6 +43,7 @@ static inline void gaussian_pair(double *z0, double *z1, gsl_rng *rng) {
 
 static int setup_trajectory(hmc_t *hmc) {
     lattice_t *lat = hmc->lat;
+    dirac_ctx_t *ctx = hmc->ctx;
     // we want to store the previous config at hmc.U, and the copy back if rejected (or do pointer swap)
     memcpy(hmc->U, lat->U, lat->volume*D*2*sizeof(double));
     for (int32_t i = 0; i < lat->volume*D/2; i++) {
@@ -59,7 +58,7 @@ static int setup_trajectory(hmc_t *hmc) {
     }
     for (int32_t n = 0; n < lat->volume; n++) {
         // void dirac_op(double *b, const double *x, const int32_t n, const lattice_t *lat) {
-        const int32_t *nbfs = &hmc->nbf[8*n];
+        const int32_t *nbfs = &ctx->nbf[8*n];
         dirac_op(hmc->phi, hmc->tphi, n, lat, nbfs);
     }
     if ( cg_solve(hmc->cg, 1E-14, 2*4*lat->volume) < 0 ) {
@@ -171,45 +170,6 @@ static inline double fermion_action(const double *phi, const double *tphi, const
     return sum[0];
 }
 
-static void dirac_ctx_destroy(dirac_ctx_t *ctx) {
-    if (ctx == NULL) return;
-    free(ctx->buf); free(ctx);
-}
-
-static dirac_ctx_t *dirac_ctx_init(hmc_t *hmc) {
-    dirac_ctx_t *ctx = calloc(1,sizeof(dirac_ctx_t));
-    if (ctx == NULL) goto bad_malloc;
-
-    ctx->lat = hmc->lat;
-
-    ctx->buf = malloc((size_t)hmc->lat->volume*4*2*sizeof(double)); // in U(1), we have Dirac indices (4)
-    if (ctx->buf == NULL) goto bad_malloc;
-
-    ctx->nbf = hmc->nbf;
-
-    return ctx;
-
-bad_malloc:
-    dirac_ctx_destroy(ctx);
-    fprintf(stderr, "malloc() returned NULL in hmc_init()!\n");
-    return NULL;
-}
-
-void d5d5_op(double *b, const double *x, void *ctx) {
-    dirac_ctx_t *c = ctx;
-    const lattice_t *lat = c->lat;
-#pragma omp for
-    for (int32_t n = 0; n < lat->volume; n++) {
-        const int32_t *nbfs = &c->nbf[8*n];
-        dirac_dag_op(c->buf,x,n,lat,nbfs);
-    }
-#pragma omp for
-    for (int32_t n = 0; n < lat->volume; n++) { 
-        const int32_t *nbfs = &c->nbf[8*n];
-        dirac_op(b,c->buf,n,lat,nbfs);
-    }
-}
-
 static inline void fermion_force(double *force, const lattice_t *lat, const double *tphi, const int32_t k, const int32_t mu) {
     int32_t c[4]; site_coords(lat, k, c);
     int32_t km = shift(lat, k, c, mu, +1);
@@ -286,25 +246,24 @@ static inline void compute_force(double *force, lattice_t *lat, double *tphi, in
     *force += lat->beta*loc[1];  // we want the imaginary part
 }
 
-static inline void first_step(hmc_t *hmc) {
+static inline void update_P(hmc_t *hmc, double eps) {
     lattice_t *lat = hmc->lat;
 #pragma omp parallel for
     for (int32_t n = 0; n < lat->volume; n++) {
         for (int32_t mu = 0; mu < D; mu++) {
             double force;
             compute_force(&force, lat, hmc->tphi, n, mu, &hmc->nbs[10*(D*n+mu)]);
-            hmc->P[D*n+mu] -= (hmc->epsilon/2.0) * force;
+            hmc->P[D*n+mu] -= eps * force;
         }
     }
 }
 
-static inline int inter_steps(hmc_t *hmc) {
-    // update U
+static inline void update_U(hmc_t *hmc, double eps) {
     lattice_t *lat = hmc->lat;
 #pragma omp parallel for
     for (int32_t n = 0; n < lat->volume; n++) {
         for (int32_t mu = 0; mu < D; mu++) {
-            double eP = hmc->epsilon * hmc->P[D*n+mu];
+            double eP = eps * hmc->P[D*n+mu];
             // Cayley form
             double h = 0.5*eP;
             double d = 1.0/(1.0 + h*h);
@@ -314,56 +273,6 @@ static inline int inter_steps(hmc_t *hmc) {
             for (int32_t i = 0; i < 2; i++) lat->U[2*(D*n+mu) + i] = out[i];
         }
     }
-    // we must update entire lattice before updating P
-    
-    // run conjugate gradient after updating gauge fields
-    if ( cg_solve(hmc->cg, 1E-14, 2*4*lat->volume) < 0 ) {
-        return -1;
-    }
-
-    // update P
-#pragma omp parallel for
-    for (int32_t n = 0; n < lat->volume; n++) {
-        for (int32_t mu = 0; mu < D; mu++) {
-            double force;
-            compute_force(&force, lat, hmc->tphi, n, mu, &hmc->nbs[10*(D*n+mu)]);
-            hmc->P[D*n+mu] -= hmc->epsilon * force;
-        }
-    }
-    return 0;
-}
-
-static inline int last_step(hmc_t *hmc) {
-    // update U
-    lattice_t *lat = hmc->lat;
-#pragma omp parallel for
-    for (int32_t n = 0; n < lat->volume; n++) {
-        for (int32_t mu = 0; mu < D; mu++) {
-            double eP = hmc->epsilon * hmc->P[D*n+mu];
-            // Cayley form
-            double h = 0.5*eP;
-            double d = 1.0/(1.0 + h*h);
-            double exp_ieP[] = {(1.0 - h*h)*d, eP*d };
-            double out[2];
-            cmul_nn(out, exp_ieP, &lat->U[2*(D*n+mu)]);
-            for (int32_t i = 0; i < 2; i++) lat->U[2*(D*n+mu) + i] = out[i];
-        }
-    }
-
-    // update tphi
-    if ( cg_solve(hmc->cg, 1E-14, 2*4*lat->volume) < 0 ) {
-        return -1;
-    }
-
-#pragma omp parallel for
-    for (int32_t n = 0; n < lat->volume; n++) {
-        for (int32_t mu = 0; mu < D; mu++) {
-            double force;
-            compute_force(&force, lat, hmc->tphi, n, mu, &hmc->nbs[10*(D*n+mu)]);
-            hmc->P[D*n+mu] -= (hmc->epsilon/2.0) * force;
-        }
-    }
-    return 0;
 }
 
 static inline void swap_ptr(double **U, double **V) {
@@ -374,7 +283,7 @@ static inline void swap_ptr(double **U, double **V) {
 static void hmc_destroy(hmc_t *hmc) {
     if (hmc == NULL) return;
     free(hmc->U); free(hmc->P); free(hmc->phi); free(hmc->tphi); 
-    free(hmc->nbs); free(hmc->nbf);
+    free(hmc->nbs);
     cg_destroy(hmc->cg);
     dirac_ctx_destroy(hmc->ctx);
     gsl_rng_free(hmc->rng);
@@ -397,9 +306,6 @@ static hmc_t *hmc_init(lattice_t *lat, int32_t leapfrog_steps, double epsilon) {
     hmc->nbs  = malloc((size_t)10*lat->volume*D*sizeof(int32_t));
     if (hmc->nbs == NULL) goto bad_malloc;
 
-    hmc->nbf  = malloc((size_t)8*lat->volume*sizeof(int32_t));
-    if (hmc->nbf == NULL) goto bad_malloc;
-
     hmc->leapfrog_steps = leapfrog_steps;
     hmc->epsilon = epsilon;
 
@@ -407,12 +313,11 @@ static hmc_t *hmc_init(lattice_t *lat, int32_t leapfrog_steps, double epsilon) {
         for (int32_t mu = 0; mu < D; mu++) {
             staple_neighbors(&hmc->nbs[10*(D*n+mu)], lat, n, mu);
         }
-        compute_neighbors(&hmc->nbf[8*n], lat, n);
     }
 
     hmc->lat = lat;
 
-    hmc->ctx = dirac_ctx_init(hmc);
+    hmc->ctx = dirac_ctx_init(lat);
     if (hmc->ctx == NULL) goto bad_malloc;
 
     hmc->cg = cg_init(hmc->tphi, d5d5_op, hmc->ctx, hmc->phi, 4*lat->volume);
@@ -445,11 +350,15 @@ int hmc_run(lattice_t *lat, int32_t trajectories, int32_t leapfrog_steps, double
         for (int32_t i = 0; i < lat->volume*D; i++) P2 -= hmc->P[i]*hmc->P[i];
         double SG = -gauge_action(hmc->lat)-fermion_action(hmc->phi, hmc->tphi, hmc->lat);
 
-        first_step(hmc);
+        update_P(hmc, hmc->epsilon/2.0);
         for (int32_t i = 0; i < leapfrog_steps-1; i++) {
-            if ( inter_steps(hmc) < 0 ) return -1;
+            update_U(hmc, hmc->epsilon);
+            cg_solve(hmc->cg, 1E-14, 2*4*lat->volume);
+            update_P(hmc, hmc->epsilon);
         }
-        if ( last_step(hmc) < 0 ) return -1;
+        update_U(hmc, hmc->epsilon);
+        cg_solve(hmc->cg, 1E-14, 2*4*lat->volume);
+        update_P(hmc, hmc->epsilon/2.0);
 
         // do accept reject
         // need to compute entire action and also tr P^2 for new P
@@ -467,15 +376,25 @@ int hmc_run(lattice_t *lat, int32_t trajectories, int32_t leapfrog_steps, double
 
         // write out plaquette sum to binary file
         // quick and dirty for now
-        char data_path[] = "/home/work/projects/hmc_u1/data/plaquette_sum.bin";
         if (t%10 == 0) {
-            double psum = plaquette_sum(lat)/(3*lat->volume);
-            write_data_to_file(psum, data_path);
+            char data_path[500];
+            // sprintf(data_path, "/home/work/projects/hmc_u1/data/plaquette_sum_%.3lf_%.3lf.bin", lat->beta, lat->mass);
+            // double psum = plaquette_sum(lat)/(3*lat->volume);
+            // write_data_to_file(psum, data_path);
+
+            // char data_path[500];
+            sprintf(data_path, "/home/work/projects/hmc_u1/data/chiral_cond_%.3lf_%.3lf.bin", lat->beta, lat->mass);
+            double trace;
+            if (chiral_condensate(&trace, lat, hmc->ctx) < 0) {
+                hmc_destroy(hmc);
+                return -1;
+            }
+            printf("Per config <ψψ> = %lf\n", trace);
+            write_data_to_file(trace, data_path);
         }
     }
 
 
-    // int32_t total_ar = (int32_t)trajectories;
     printf("Acceptance rate: %f\n", (double)accept_count/trajectories);
 
     hmc_destroy(hmc);
@@ -521,5 +440,85 @@ int hmc_run(lattice_t *lat, int32_t trajectories, int32_t leapfrog_steps, double
 //     // If we only change one gauge link at a time, we only need to check the local contribution to the action
 //     //        S[U']_loc = (beta/N) Re tr [6 - U' A] <-- N = 1 for U(1)
 //     //        A = sum of staples
+// }
+
+// static inline void first_step(hmc_t *hmc) {
+//     lattice_t *lat = hmc->lat;
+// #pragma omp parallel for
+//     for (int32_t n = 0; n < lat->volume; n++) {
+//         for (int32_t mu = 0; mu < D; mu++) {
+//             double force;
+//             compute_force(&force, lat, hmc->tphi, n, mu, &hmc->nbs[10*(D*n+mu)]);
+//             hmc->P[D*n+mu] -= (hmc->epsilon/2.0) * force;
+//         }
+//     }
+// }
+//
+// static inline int inter_steps(hmc_t *hmc) {
+//     // update U
+//     lattice_t *lat = hmc->lat;
+// #pragma omp parallel for
+//     for (int32_t n = 0; n < lat->volume; n++) {
+//         for (int32_t mu = 0; mu < D; mu++) {
+//             double eP = hmc->epsilon * hmc->P[D*n+mu];
+//             // Cayley form
+//             double h = 0.5*eP;
+//             double d = 1.0/(1.0 + h*h);
+//             double exp_ieP[] = {(1.0 - h*h)*d, eP*d };
+//             double out[2];
+//             cmul_nn(out, exp_ieP, &lat->U[2*(D*n+mu)]);
+//             for (int32_t i = 0; i < 2; i++) lat->U[2*(D*n+mu) + i] = out[i];
+//         }
+//     }
+//     // we must update entire lattice before updating P
+//
+//     // run conjugate gradient after updating gauge fields
+//     if ( cg_solve(hmc->cg, 1E-14, 2*4*lat->volume) < 0 ) {
+//         return -1;
+//     }
+//
+//     // update P
+// #pragma omp parallel for
+//     for (int32_t n = 0; n < lat->volume; n++) {
+//         for (int32_t mu = 0; mu < D; mu++) {
+//             double force;
+//             compute_force(&force, lat, hmc->tphi, n, mu, &hmc->nbs[10*(D*n+mu)]);
+//             hmc->P[D*n+mu] -= hmc->epsilon * force;
+//         }
+//     }
+//     return 0;
+// }
+//
+// static inline int last_step(hmc_t *hmc) {
+//     // update U
+//     lattice_t *lat = hmc->lat;
+// #pragma omp parallel for
+//     for (int32_t n = 0; n < lat->volume; n++) {
+//         for (int32_t mu = 0; mu < D; mu++) {
+//             double eP = hmc->epsilon * hmc->P[D*n+mu];
+//             // Cayley form
+//             double h = 0.5*eP;
+//             double d = 1.0/(1.0 + h*h);
+//             double exp_ieP[] = {(1.0 - h*h)*d, eP*d };
+//             double out[2];
+//             cmul_nn(out, exp_ieP, &lat->U[2*(D*n+mu)]);
+//             for (int32_t i = 0; i < 2; i++) lat->U[2*(D*n+mu) + i] = out[i];
+//         }
+//     }
+//
+//     // update tphi
+//     if ( cg_solve(hmc->cg, 1E-14, 2*4*lat->volume) < 0 ) {
+//         return -1;
+//     }
+//
+// #pragma omp parallel for
+//     for (int32_t n = 0; n < lat->volume; n++) {
+//         for (int32_t mu = 0; mu < D; mu++) {
+//             double force;
+//             compute_force(&force, lat, hmc->tphi, n, mu, &hmc->nbs[10*(D*n+mu)]);
+//             hmc->P[D*n+mu] -= (hmc->epsilon/2.0) * force;
+//         }
+//     }
+//     return 0;
 // }
 

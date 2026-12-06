@@ -6,13 +6,13 @@ BUILD_DIR := build
 
 CPPFLAGS  := -I$(INC_DIR)
 DEPFLAGS  := -MMD -MP
-CFLAGS    := -Wall -Wextra -Werror -Wpedantic -Wformat-overflow -fopenmp -O3 -flto -march=native -ffp-contract=off
+CFLAGS    := -Wall -Wextra -Werror -Wpedantic -Wformat-overflow  -fopenmp -O3 -flto -march=native -ffp-contract=off
 # -fsanitize=address,undefined ## ad to CFLAGS for memory checking
 LDFLAGS   := -L$(BUILD_DIR) -fopenmp -flto
 # Order matters for static libs: dependents first, dependencies last
-LDLIBS    := -lhmc -lcg -lfermion -lu1 -lgsl -lm
+LDLIBS    := -lhmc -lcg -lfermion -lbicgstab -lu1 -lgsl -lm
 
-LIBS      := hmc u1 cg fermion
+LIBS      := hmc u1 cg bicgstab fermion
 LIBFILES  := $(LIBS:%=$(BUILD_DIR)/lib%.a)
 
 # Override on the command line, e.g.  make file=source_avg_num

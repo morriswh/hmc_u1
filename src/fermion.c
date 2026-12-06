@@ -1,8 +1,12 @@
 #include "fermion.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <omp.h>
+#include <math.h>
 
 #include "sizes.h"
+#include "bicgstab.h"
 
 static inline int32_t shift(const lattice_t *lat, int64_t i, const int32_t c[D], int32_t mu, int32_t dir) {
     // site index one step from i in direction mu (dir = +1 or -1), periodic
@@ -143,4 +147,129 @@ void dirac_dag_op(double *b, const double *x, const int32_t n, const lattice_t *
             b[2*(4*n+a)+1] -= 0.5*(sf[1] + sb[1]);
         }
     }
+}
+
+void dirac_ctx_destroy(dirac_ctx_t *ctx) {
+    if (ctx == NULL) return;
+    free(ctx->buf); free(ctx->nbf); free(ctx);
+}
+
+dirac_ctx_t *dirac_ctx_init(lattice_t *lat) {
+    dirac_ctx_t *ctx = calloc(1,sizeof(dirac_ctx_t));
+    if (ctx == NULL) goto bad_malloc;
+
+    ctx->lat = lat;
+
+    ctx->buf = malloc((size_t)lat->volume*4*2*sizeof(double)); // in U(1), we have Dirac indices (4)
+    if (ctx->buf == NULL) goto bad_malloc;
+
+    ctx->nbf  = malloc((size_t)8*lat->volume*sizeof(int32_t));
+    if (ctx->nbf == NULL) goto bad_malloc;
+    for (int32_t n = 0; n < lat->volume; n++) {
+        compute_neighbors(&ctx->nbf[8*n], lat, n);
+    }
+
+    return ctx;
+
+bad_malloc:
+    dirac_ctx_destroy(ctx);
+    fprintf(stderr, "malloc() returned NULL in dirac_ctx_init()!\n");
+    return NULL;
+}
+
+void d5d5_op(double *b, const double *x, void *ctx) {
+    dirac_ctx_t *c = ctx;
+    const lattice_t *lat = c->lat;
+#pragma omp for
+    for (int32_t n = 0; n < lat->volume; n++) {
+        const int32_t *nbfs = &c->nbf[8*n];
+        dirac_dag_op(c->buf,x,n,lat,nbfs);
+    }
+#pragma omp for
+    for (int32_t n = 0; n < lat->volume; n++) { 
+        const int32_t *nbfs = &c->nbf[8*n];
+        dirac_op(b,c->buf,n,lat,nbfs);
+    }
+}
+
+void d_op(double *b, const double *x, void *ctx) {
+    dirac_ctx_t *c = ctx;
+    const lattice_t *lat = c->lat;
+#pragma omp for
+    for (int32_t n = 0; n < lat->volume; n++) { 
+        const int32_t *nbfs = &c->nbf[8*n];
+        dirac_op(b,x,n,lat,nbfs);
+    }
+}
+
+static inline void rand_z4(double *z) {
+    double p = (rand() & 1) ? 1.0 : -1.0;
+    int s = (rand() & 1) ? 1 : 0;
+    z[s] = p;
+}
+// This is better for smaller lattices
+int chiral_condensate(double *trace, const lattice_t *lat, dirac_ctx_t *ctx) {
+    double *x = malloc((size_t)2*lat->volume*D*sizeof(double));
+    for (int32_t i = 0; i < 2*lat->volume*D; i++) x[i] = 0.0;
+    double *b = malloc((size_t)2*lat->volume*D*sizeof(double));
+    bicgstab_t *bcgs = bicgstab_init(x, d_op, ctx, b, lat->volume*D);
+
+    double tr = 0.0, ti = 0.0;
+    for (int32_t k = 0; k < lat->volume*D; k++) {
+        for (int32_t j = 0; j < lat->volume*D; j++) {
+            b[2*j] = 0.0; b[2*j+1] = 0.0;
+        }
+        b[2*k] = 1.0;
+        if (bicgstab_solve(bcgs, 1E-10, lat->volume*D*2) < 0) {
+            bicgstab_destroy(bcgs);
+            free(x); free(b);
+            return -1;
+        }
+        tr += x[2*k];
+        ti += x[2*k+1];
+    }
+    printf("%lf, %lf\n", tr, ti);
+    *trace = tr/lat->volume;
+    bicgstab_destroy(bcgs);
+    free(x); free(b);
+
+    return 0;
+}
+
+// At some point, exact solutions become too expensive, when is that?
+int stochastic_chiral_condensate(double *trace, const lattice_t *lat, dirac_ctx_t *ctx) {
+    double *x = malloc((size_t)2*lat->volume*D*sizeof(double));
+    for (int32_t i = 0; i < 2*lat->volume*D; i++) x[i] = 0.0;
+    double *b = malloc((size_t)2*lat->volume*D*sizeof(double));
+    bicgstab_t *bcgs = bicgstab_init(x, d_op, ctx, b, lat->volume*D);
+
+    double t = 0, t2 = 0, var = 1.0;
+    int32_t max_iter = 100000, k = 0;
+    // for (int32_t k = 0; k < num_iter; k++) {
+    while (var > (k-1)*1E-4 && k < max_iter) {
+    // while (k < max_iter) {
+        for (int32_t j = 0; j < lat->volume*D; j++) {
+            b[2*j] = 0.0; b[2*j+1] = 0.0;
+            rand_z4(&b[2*j]);
+        }
+        if (bicgstab_solve(bcgs, 1E-10, lat->volume*D*2) < 0) {
+            bicgstab_destroy(bcgs);
+            free(x); free(b);
+            return -1;
+        }
+        double s = 0;
+        for (int32_t j = 0; j < 2*lat->volume*D; j++) s += bcgs->b[j]*bcgs->x[j];
+        t += s; t2 += s*s;
+        k++;
+        var = (k > 2) ? (t2 - t*t/k)/k : 1.0;
+        if (k % 100 == 0) {
+            printf("%d, %lf\n", k, var/(k-1));
+        }
+    }
+    // printf("%d, %lf\n", k, var);
+    *trace = t/(k*lat->volume);
+    bicgstab_destroy(bcgs);
+    free(x); free(b);
+
+    return 0;
 }

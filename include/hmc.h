@@ -4,13 +4,8 @@
 #include <gsl/gsl_rng.h>
 
 #include "u1.h"
+#include "fermion.h"
 #include "cg.h"
-
-typedef struct {
-    const lattice_t *lat;
-    double *buf;
-    int32_t *nbf;
-} dirac_ctx_t;
 
 typedef struct {
     double *U;   // store original links here, and copy back if rejection
@@ -19,8 +14,8 @@ typedef struct {
     cg_t *cg;
     lattice_t *lat;
     dirac_ctx_t *ctx; // context or d5d5 operator
+    // eventually we want to move nbs somewhere else I think
     int32_t *nbs; // points used for staple, should be 10*(lattice volume)*(num dimensions)
-    int32_t *nbf;
     int32_t leapfrog_steps;
     double epsilon;
     gsl_rng *rng;
